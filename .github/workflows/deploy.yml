@@ -1,0 +1,102 @@
+
+
+name: Deploy n8n
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Package and upload deployment files
+        run: |
+          set -euo pipefail
+
+          tar -czf deployment.tar.gz \
+            -C scripts compose.yaml deploy.sh
+
+          aws s3 cp deployment.tar.gz \
+            "s3://${{ vars.DEPLOY_BUCKET }}/releases/${GITHUB_SHA}.tar.gz"
+
+      - name: Send deployment command to EC2
+        id: deploy
+        run: |
+          set -euo pipefail
+
+          cat > ssm-parameters.json <<EOF
+          {
+            "commands": [
+              "set -e",
+              "mkdir -p /opt/n8n",
+              "aws s3 cp s3://${{ vars.DEPLOY_BUCKET }}/releases/${GITHUB_SHA}.tar.gz /tmp/deployment.tar.gz",
+              "tar -xzf /tmp/deployment.tar.gz -C /opt/n8n",
+              "bash /opt/n8n/deploy.sh"
+            ]
+          }
+          EOF
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "${{ vars.EC2_INSTANCE_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters file://ssm-parameters.json \
+            --query 'Command.CommandId' \
+            --output text)
+
+          echo "command_id=$COMMAND_ID" >> "$GITHUB_OUTPUT"
+          echo "Deployment command: $COMMAND_ID"
+
+      - name: Wait for deployment
+        run: |
+          set -euo pipefail
+
+          COMMAND_ID="${{ steps.deploy.outputs.command_id }}"
+          INSTANCE_ID="${{ vars.EC2_INSTANCE_ID }}"
+
+          for attempt in $(seq 1 30); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query 'Status' \
+              --output text 2>/dev/null || true)
+
+            echo "Attempt $attempt: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$INSTANCE_ID" \
+                --query '{Status:Status,Output:StandardOutputContent}' \
+                --output json
+              exit 0
+            fi
+
+            case "$STATUS" in
+              Failed|Cancelled|TimedOut|DeliveryTimedOut|ExecutionTimedOut|Undeliverable|Terminated)
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$INSTANCE_ID"
+                exit 1
+                ;;
+            esac
+
+            sleep 20
+          done
+
+          echo "Deployment did not finish within 10 minutes."
+          exit 1
